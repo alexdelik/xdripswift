@@ -172,7 +172,7 @@ jobs:
   # Builds xDrip4iOS
   build:
     name: Build
-    needs: [validate, check_alive_and_permissions, check_latest_from_upstream, check_certs]
+    needs: [validate, check_alive_and_permissions, check_latest_from_upstream]
     runs-on: macos-26
     permissions:
       contents: write
