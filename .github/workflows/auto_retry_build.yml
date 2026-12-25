@@ -1,13 +1,17 @@
 name: 5. Auto retry build
 run-name: Auto retry build (${{ github.ref_name }})
 
-# Every 30 minutes, looks at the runs of build_xdrip.yml and decides:
+# As soon as a build fails (and every 30 minutes as a backup, because GitHub often
+# delays schedules by hours), looks at the runs of build_xdrip.yml and decides:
 #   - a build is queued or running           -> wait
 #   - the latest build failed                -> try again
 #   - last real build is RETRY_DAYS old      -> start a new build
 #   - otherwise                              -> nothing to do
 # A run cancelled by hand is not retried.
 on:
+  workflow_run:
+    workflows: ['4. Build xDrip4iOS']
+    types: [completed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -27,7 +31,9 @@ concurrency:
 jobs:
   retry:
     name: Retry or schedule build
-    if: github.repository_owner != 'JohanDegraeve'
+    if: |
+      github.repository_owner != 'JohanDegraeve' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,8 +55,10 @@ jobs:
           new_build() { post "$WF/dispatches" -f ref="$BRANCH"; }
 
           # GitHub disables schedules after 60 days without commits; re-enabling keeps this one active.
-          if [ "$DRY_RUN" != true ]; then
-            gh api -X PUT "repos/$REPO/actions/workflows/auto_retry_build.yml/enable" || echo "::warning::Could not refresh the schedule."
+          SELF="repos/$REPO/actions/workflows/auto_retry_build.yml"
+          updated=$(gh api "$SELF" --jq .updated_at)
+          if [ "$DRY_RUN" != true ] && [ $(( $(date +%s) - $(date -d "$updated" +%s) )) -gt $(( 20 * 86400 )) ]; then
+            gh api -X PUT "$SELF/enable" || echo "::warning::Could not refresh the schedule."
           fi
 
           runs=$(gh api "$WF/runs?branch=$BRANCH&per_page=100")
