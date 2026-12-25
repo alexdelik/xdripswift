@@ -1,8 +1,10 @@
 name: 5. Auto retry build
 run-name: Auto retry build (${{ github.ref_name }})
 
-# As soon as a build fails (and every 30 minutes as a backup, because GitHub often
-# delays schedules by hours), looks at the runs of build_xdrip.yml and decides:
+# Keeps trying until a build succeeds. GitHub does not report the end of builds that this
+# workflow started itself, so the job stays open, waits for the result and tries again.
+# It starts when a build started by hand fails, or by schedule (often hours late).
+# It looks at the runs of build_xdrip.yml and decides:
 #   - a build is queued or running           -> wait
 #   - the latest build failed                -> try again
 #   - last real build is RETRY_DAYS old      -> start a new build
@@ -35,7 +37,7 @@ jobs:
       github.repository_owner != 'JohanDegraeve' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
       - name: Decide and act
         shell: bash
@@ -45,75 +47,112 @@ jobs:
           BRANCH: ${{ github.event.repository.default_branch }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           RETRY_DAYS: 30
+          POLL_SECONDS: 60
+          MAX_SECONDS: 18000 # hand over to a fresh run before GitHub's 6 hour job limit
           MAX_REAL_FAILURES: 3 # stop when the build itself fails this often (not for missing runners)
         run: |
           set -euo pipefail
           WF="repos/$REPO/actions/workflows/build_xdrip.yml"
 
           say() { echo "$1"; echo "$1" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
-          post() { if [ "$DRY_RUN" = true ]; then echo "DRY RUN: $*"; else gh api -X POST "$@"; fi; }
+          get() { # read from the API, riding out short outages
+            local try
+            for try in 1 2 3 4; do
+              if gh api "$@"; then return 0; fi
+              sleep $(( POLL_SECONDS / 4 * try ))
+            done
+            return 1
+          }
+          post() {
+            if [ "$DRY_RUN" = true ]; then echo "DRY RUN: $*"; return 0; fi
+          next=wait
+            if gh api -X POST "$@"; then
+              post_errors=0
+            else
+              post_errors=$(( post_errors + 1 ))
+              if [ "$post_errors" -ge 5 ]; then echo "::error::GitHub keeps refusing to start the build."; exit 1; fi
+            fi
+          }
           new_build() { post "$WF/dispatches" -f ref="$BRANCH"; }
 
           # GitHub disables schedules after 60 days without commits; re-enabling keeps this one active.
           SELF="repos/$REPO/actions/workflows/auto_retry_build.yml"
-          updated=$(gh api "$SELF" --jq .updated_at)
+          updated=$(get "$SELF" --jq .updated_at)
           if [ "$DRY_RUN" != true ] && [ $(( $(date +%s) - $(date -d "$updated" +%s) )) -gt $(( 20 * 86400 )) ]; then
             gh api -X PUT "$SELF/enable" || echo "::warning::Could not refresh the schedule."
           fi
 
-          runs=$(gh api "$WF/runs?branch=$BRANCH&per_page=100")
+          post_errors=0
+          next=done # "wait": look again later, "done": nothing left to do
 
-          if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" > /dev/null; then
-            say "A build is already queued or running. Waiting."
-            exit 0
-          fi
+          decide() {
+            runs=$(get "$WF/runs?branch=$BRANCH&per_page=100")
 
-          latest=$(jq -c '.workflow_runs[0] // empty' <<< "$runs")
-          if [ -z "$latest" ]; then
-            say "No earlier build found. Starting one."
-            new_build
-            exit 0
-          fi
-          id=$(jq -r .id <<< "$latest")
-          conclusion=$(jq -r .conclusion <<< "$latest")
-
-          if [[ $conclusion == failure || $conclusion == timed_out || $conclusion == startup_failure ]]; then
-            # A job that never got a runner is "cancelled"; a job that ran and broke is "failure".
-            broken=$(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" \
-              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .id' | wc -l)
-            head=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
-            age=$(( ( $(date +%s) - $(jq -r '.created_at | fromdate' <<< "$latest") ) / 86400 ))
-
-            if [ "$(jq -r .head_sha <<< "$latest")" != "$head" ]; then
-              say "Build $id failed and the code has changed since. Starting a new build."
-              new_build
-            elif [ "$broken" -ge "$MAX_REAL_FAILURES" ]; then
-              say "Build $id failed $broken times with a real error. Not retrying: check its log, then start a build by hand."
-            elif [ "$conclusion" = startup_failure ]; then
-              say "Build $id could not start because of a workflow error. Not retrying."
-            elif [ "$age" -ge 28 ] || [ "$(jq -r .run_attempt <<< "$latest")" -ge 50 ]; then
-              say "Build $id is too old or was retried too often to be re-run. Starting a new build."
-              new_build
-            else
-              say "Build $id failed. Re-running its failed jobs."
-              post "repos/$REPO/actions/runs/$id/rerun-failed-jobs"
+            if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" > /dev/null; then
+              if [ "$next" != wait ]; then say "A build is queued or running. Waiting for its result."; fi
+              next=wait
+              return 0
             fi
-            exit 0
-          fi
 
-          # A run can succeed without building (weekly check, no updates), so look for the Build job.
-          last_build=""
-          for run in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs"); do
-            last_build=$(gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" \
-              --jq '.jobs[] | select(.name == "Build" and .conclusion == "success") | .completed_at')
-            if [ -n "$last_build" ]; then break; fi
+            next=done
+            latest=$(jq -c '.workflow_runs[0] // empty' <<< "$runs")
+            if [ -z "$latest" ]; then
+              say "No earlier build found. Starting one."
+              new_build
+              return 0
+            fi
+            id=$(jq -r .id <<< "$latest")
+            conclusion=$(jq -r .conclusion <<< "$latest")
+
+            if [[ $conclusion == failure || $conclusion == timed_out || $conclusion == startup_failure ]]; then
+              # A job that never got a runner is "cancelled"; a job that ran and broke is "failure".
+              broken=$(get --paginate "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" \
+                --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .id' | wc -l)
+              head=$(get "repos/$REPO/commits/$BRANCH" --jq .sha)
+              age=$(( ( $(date +%s) - $(jq -r '.created_at | fromdate' <<< "$latest") ) / 86400 ))
+
+              if [ "$(jq -r .head_sha <<< "$latest")" != "$head" ]; then
+                say "Build $id failed and the code has changed since. Starting a new build."
+                new_build
+              elif [ "$broken" -ge "$MAX_REAL_FAILURES" ]; then
+                say "Build $id failed $broken times with a real error. Not retrying: check its log, then start a build by hand."
+              elif [ "$conclusion" = startup_failure ]; then
+                say "Build $id could not start because of a workflow error. Not retrying."
+              elif [ "$age" -ge 28 ] || [ "$(jq -r .run_attempt <<< "$latest")" -ge 50 ]; then
+                say "Build $id is too old or was retried too often to be re-run. Starting a new build."
+                new_build
+              else
+                say "Build $id failed. Re-running its failed jobs."
+                post "repos/$REPO/actions/runs/$id/rerun-failed-jobs"
+              fi
+              return 0
+            fi
+
+            # A run can succeed without building (weekly check, no updates), so look for the Build job.
+            last_build=""
+            for run in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs"); do
+              last_build=$(get "repos/$REPO/actions/runs/$run/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Build" and .conclusion == "success") | .completed_at')
+              if [ -n "$last_build" ]; then break; fi
+            done
+
+            if [ -n "$last_build" ] && [ $(( $(date +%s) - $(date -d "$last_build" +%s) )) -lt $(( RETRY_DAYS * 86400 )) ]; then
+              say "Last successful build: $last_build. Next one is due $RETRY_DAYS days later."
+            elif [ "$conclusion" = cancelled ]; then
+              say "The latest build was cancelled by hand. Not starting another."
+            else
+              say "Last successful build: ${last_build:-none found}. Starting the monthly build."
+              new_build
+            fi
+          }
+
+          while true; do
+            decide
+            if [ "$next" = done ] || [ "$DRY_RUN" = true ]; then break; fi
+            if [ "$SECONDS" -ge "$MAX_SECONDS" ]; then
+              say "Handing over to a fresh run."
+              gh api -X POST "$SELF/dispatches" -f ref="$BRANCH"
+              break
+            fi
+            sleep "$POLL_SECONDS"
           done
-
-          if [ -n "$last_build" ] && [ $(( $(date +%s) - $(date -d "$last_build" +%s) )) -lt $(( RETRY_DAYS * 86400 )) ]; then
-            say "Last successful build: $last_build. Next one is due $RETRY_DAYS days later."
-          elif [ "$conclusion" = cancelled ]; then
-            say "The latest build was cancelled by hand. Not starting another."
-          else
-            say "Last successful build: ${last_build:-none found}. Starting the monthly build."
-            new_build
-          fi
