@@ -73,20 +73,27 @@ jobs:
               if [ "$post_errors" -ge 5 ]; then echo "::error::GitHub keeps refusing to start the build."; exit 1; fi
             fi
           }
+          outage() { # GitHub did not answer: look again later instead of giving up
+            next=wait
+            outages=$(( outages + 1 ))
+            echo "::warning::GitHub is not answering ($outages). Will look again."
+            if [ "$outages" -ge 30 ]; then echo "::error::GitHub has not answered for too long."; exit 1; fi
+          }
           new_build() { post "$WF/dispatches" -f ref="$BRANCH"; }
 
           # GitHub disables schedules after 60 days without commits; re-enabling keeps this one active.
           SELF="repos/$REPO/actions/workflows/auto_retry_build.yml"
-          updated=$(get "$SELF" --jq .updated_at)
+          updated=$(get "$SELF" --jq .updated_at) || updated=now
           if [ "$DRY_RUN" != true ] && [ $(( $(date +%s) - $(date -d "$updated" +%s) )) -gt $(( 20 * 86400 )) ]; then
             gh api -X PUT "$SELF/enable" || echo "::warning::Could not refresh the schedule."
           fi
 
           post_errors=0
+          outages=0
           next=done # "wait": look again later, "done": nothing left to do
 
           decide() {
-            runs=$(get "$WF/runs?branch=$BRANCH&per_page=100")
+            runs=$(get "$WF/runs?branch=$BRANCH&per_page=100") || { outage; return 0; }
 
             if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" > /dev/null; then
               if [ "$next" != wait ]; then say "A build is queued or running. Waiting for its result."; fi
@@ -106,19 +113,28 @@ jobs:
 
             if [[ $conclusion == failure || $conclusion == timed_out || $conclusion == startup_failure ]]; then
               # A job that never got a runner is "cancelled"; a job that ran and broke is "failure".
-              broken=$(get --paginate "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" \
-                --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .id' | wc -l)
-              head=$(get "repos/$REPO/commits/$BRANCH" --jq .sha)
+              # Asked per attempt: the list of all attempts at once makes GitHub fail (HTTP 502).
+              attempt=$(jq -r .run_attempt <<< "$latest")
+              broken=0
+              for (( n = attempt; n > 0 && n > attempt - 10; n-- )); do
+                found=$(get "repos/$REPO/actions/runs/$id/attempts/$n/jobs?per_page=100" \
+                  --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length') || { outage; return 0; }
+                if [ "$found" -gt 0 ]; then broken=$(( broken + 1 )); fi
+              done
+              # Changes to this file alone do not matter to the build, so its finished steps are kept.
+              changed=$(get "repos/$REPO/compare/$(jq -r .head_sha <<< "$latest")...$BRANCH" \
+                --jq '[.files[].filename | select(. != ".github/workflows/auto_retry_build.yml")] | length') || { outage; return 0; }
+              outages=0
               age=$(( ( $(date +%s) - $(jq -r '.created_at | fromdate' <<< "$latest") ) / 86400 ))
 
-              if [ "$(jq -r .head_sha <<< "$latest")" != "$head" ]; then
+              if [ "$changed" -gt 0 ]; then
                 say "Build $id failed and the code has changed since. Starting a new build."
                 new_build
               elif [ "$broken" -ge "$MAX_REAL_FAILURES" ]; then
                 say "Build $id failed $broken times with a real error. Not retrying: check its log, then start a build by hand."
               elif [ "$conclusion" = startup_failure ]; then
                 say "Build $id could not start because of a workflow error. Not retrying."
-              elif [ "$age" -ge 28 ] || [ "$(jq -r .run_attempt <<< "$latest")" -ge 50 ]; then
+              elif [ "$age" -ge 28 ] || [ "$attempt" -ge 50 ]; then
                 say "Build $id is too old or was retried too often to be re-run. Starting a new build."
                 new_build
               else
@@ -132,9 +148,10 @@ jobs:
             last_build=""
             for run in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs"); do
               last_build=$(get "repos/$REPO/actions/runs/$run/jobs?per_page=100" \
-                --jq '.jobs[] | select(.name == "Build" and .conclusion == "success") | .completed_at')
+                --jq '.jobs[] | select(.name == "Build" and .conclusion == "success") | .completed_at') || { outage; return 0; }
               if [ -n "$last_build" ]; then break; fi
             done
+            outages=0
 
             if [ -n "$last_build" ] && [ $(( $(date +%s) - $(date -d "$last_build" +%s) )) -lt $(( RETRY_DAYS * 86400 )) ]; then
               say "Last successful build: $last_build. Next one is due $RETRY_DAYS days later."
